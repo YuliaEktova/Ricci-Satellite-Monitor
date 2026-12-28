@@ -124,5 +124,22 @@ class Tests(unittest.TestCase):
         independent={"platform":"landsat-8","provider":"Earth Search","qa_cloud_pct":4}
         self.assertEqual(m.alternative_kind(independent,main),"independent_source")
 
+    def test_priority_stop_and_fallback(self):
+        image={"quality_status":"usable"}
+        self.assertFalse(m.should_expand(False,image,image))
+        self.assertTrue(m.should_expand(True,image,image))
+        self.assertTrue(m.should_expand(False,None,image))
+        self.assertTrue(m.should_expand(False,image,None))
+
+    def test_aoi_geojson_and_exact_source_link(self):
+        ring=m.aoi_geojson([1,2,3,4])["features"][0]["geometry"]["coordinates"][0]
+        self.assertEqual(ring[0],ring[-1])
+        self.assertEqual(len(ring),5)
+        f={"id":"example-item","collection":"sentinel-2-l2a",
+           "properties":{"datetime":"2026-06-01T10:00:00Z","platform":"sentinel-2a"}}
+        r=m.metadata("Earth Search",f,[1,2,3,4])
+        self.assertEqual(r["source_url"],"https://earth-search.aws.element84.com/v1/collections/sentinel-2-l2a/items/example-item")
+        self.assertNotIn("?",r["source_url"])
+
 if __name__=="__main__":
     unittest.main()

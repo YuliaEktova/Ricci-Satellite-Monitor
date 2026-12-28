@@ -33,6 +33,26 @@ def bbox(lat, lon, size):
     dx = dy / math.cos(math.radians(lat))
     return [lon-dx, lat-dy, lon+dx, lat+dy]
 
+def aoi_geojson(bounds):
+    w,s,e,n=bounds
+    return {"type":"FeatureCollection","features":[{"type":"Feature","properties":{"name":"Site AOI"},
+        "geometry":{"type":"Polygon","coordinates":[[[w,s],[e,s],[e,n],[w,n],[w,s]]]}}]}
+
+def should_expand(extended, historical, recent):
+    """Stop when both primary images pass; never claim skipped routes lack imagery."""
+    return bool(extended or not historical or not recent)
+
+def item_link(provider, feature):
+    """Stable catalog item URL: no credentials, signed asset links or session shares."""
+    endpoint=PROVIDERS.get(provider)
+    if not endpoint:
+        return None
+    root=endpoint.rsplit("/search",1)[0]
+    collection=feature.get("collection")
+    if not collection:
+        collection="landsat-c2-l2" if "landsat" in platform(feature).lower() else "sentinel-2-l2a"
+    return root+"/collections/"+urllib.parse.quote(str(collection),safe="")+"/items/"+urllib.parse.quote(str(feature["id"]),safe="")
+
 def json_request(url):
     for attempt in range(3):
         try:
@@ -196,6 +216,7 @@ def metadata(provider, feature, bounds):
                    if canonical_time else acquired)
     return {"provider":provider,"id":str(feature["id"]),"date":str(acquisition(feature)),
             "platform":platform(feature),"acquired_at":acquired,"identity_time":identity_time,
+            "source_url":item_link(provider,feature),"source_link_kind":"exact_catalog_item (not configured map viewer)",
             "relative_orbit":orbit,"landsat_scene":p.get("landsat:scene_id"),
             "scene_cloud_pct":p.get("eo:cloud_cover"),
             "resolution_m":30 if "landsat" in platform(feature).lower() else 10,
@@ -401,6 +422,8 @@ def main():
     parser.add_argument("--historical",type=dt.date.fromisoformat)
     parser.add_argument("--exclude-id",action="append",default=[])
     parser.add_argument("--out",type=pathlib.Path,required=True)
+    parser.add_argument("--extended",action="store_true",help="Search all alternate sources even if main pair is usable")
+    parser.add_argument("--aoi-only",action="store_true",help="Write only a GeoJSON contour for Planet Explorer import; no network or GDAL")
     args=parser.parse_args()
     if not -80 < args.lat < 80 or not -180 < args.lon < 180 or not 100 <= args.size_m <= 20000:
         parser.error("Use latitude (-80,80), longitude (-180,180), size 100–20000 m")
@@ -409,6 +432,13 @@ def main():
         parser.error("Antimeridian-spanning crop unsupported")
     if args.historical and args.historical > args.as_of:
         parser.error("Historical date must not be later than as-of")
+    if args.aoi_only:
+        args.out.mkdir(parents=True,exist_ok=True)
+        aoi=args.out/"aoi.geojson"
+        if aoi.exists(): parser.error("Choose a fresh output directory")
+        aoi.write_text(json.dumps(aoi_geojson(b),ensure_ascii=False,indent=2))
+        print(str(aoi))
+        return 0
     try:
         from osgeo import gdal
         import numpy
@@ -441,7 +471,8 @@ def main():
     historical=search(target,False,"historical",dt.date.fromisoformat(current["date"])-dt.timedelta(days=1) if current else None)
     alt_log=[]
     before_alt=len(report["catalog_attempts"])
-    alternatives=alternative_images(b,out,[historical,current],set(args.exclude_id),report["catalog_attempts"],alt_log)
+    expand=should_expand(args.extended,historical,current)
+    alternatives=alternative_images(b,out,[historical,current],set(args.exclude_id),report["catalog_attempts"],alt_log) if expand else []
     dates=sorted({r["date"] for r in (historical,current) if r})
     by_date={}
     for day in dates:
@@ -449,9 +480,9 @@ def main():
         cloud_variants=sum(r["date"]==day and r.get("alternative_kind")=="same_source_cloud_variant" for r in alternatives)
         catalog_failures=[r for r in report["catalog_attempts"][before_alt:] if r["start"]==day and (r.get("error") or r.get("warning"))]
         asset_failures=[r for r in alt_log if r["date"]==day and r.get("error")]
-        by_date[day]={"count":count,"cloud_variants":cloud_variants,"status":"found" if count else "none_available",
+        by_date[day]={"count":count,"cloud_variants":cloud_variants,"status":"found" if count else "none_available" if expand else "not_requested",
                       "catalog_failures":len(catalog_failures),"asset_failures":len(asset_failures),
-                      "coverage_note":"See source_audit.json for additional API discovery and required browser checks"}
+                      "coverage_note":"See source_audit.json for additional API discovery" if expand else "Priority pair sufficient; alternate sources not queried"}
     render(out,current,historical,target,bool(args.historical),alternatives)
     report.update({"recent":current,"historical":historical,"historical_target":str(target),
                    "historical_reference":"selected recent acquisition" if current and not args.historical else "explicit target" if args.historical else "as-of date (recent missing)",
@@ -460,13 +491,18 @@ def main():
                    "excluded_same_source":[r for r in alt_log if r.get("alternative_kind")=="same_source_excluded"],
                    "alternative_dates":dates,"alternative_by_date":by_date,
                    "main_order":[r["display_image"] for r in (historical,current) if r],
-                   "alternative_status":"found" if any(r.get("alternative_kind")=="independent_source" for r in alternatives) else "none_available",
+                   "alternative_status":"found" if any(r.get("alternative_kind")=="independent_source" for r in alternatives) else "none_available" if expand else "not_requested",
+                   "search_mode":"extended_requested" if args.extended else "fallback" if expand else "priority_stop",
+                   "search_note":"Optional additional sources skipped when usable priority pair selected; visual inspection still required.",
                    "native_rgb_resolution_m":10,"display_note":"Enlarged, no added spatial detail"})
     (out/"report.json").write_text(json.dumps(report,ensure_ascii=False,indent=2))
     from source_audit import run as run_source_audit, dates_from_report
     basis=dates_from_report(report)
     audit_dates=[v["date"] for v in basis.values()]
-    audit=run_source_audit(b,audit_dates,str(args.as_of),report["catalog_attempts"],out/"commercial_previews")
+    audit=run_source_audit(b,audit_dates,str(args.as_of),report["catalog_attempts"],out/"commercial_previews") if expand else {
+        "status":"skipped_priority_pair_sufficient","api_checks":[],"browser_tasks":[],
+        "open_catalog_attempts":report["catalog_attempts"],
+        "note":"Not searched; no inference about availability. Ask whether extended search is needed."}
     audit["date_basis"]=basis
     (out/"source_audit.json").write_text(json.dumps(audit,ensure_ascii=False,indent=2))
     report["source_audit"]="source_audit.json"

@@ -6,7 +6,7 @@
 - [Copernicus Data Space STAC](https://stac.dataspace.copernicus.eu/v1/) — anonymous catalog; raw product download/processing may require an account, OAuth, quotas, or S3 credentials. [STAC](https://documentation.dataspace.copernicus.eu/APIs/STAC.html), [tokens](https://documentation.dataspace.copernicus.eu/APIs/Token.html), [Sentinel Hub authentication](https://documentation.dataspace.copernicus.eu/APIs/SentinelHub/Overview/Authentication.html). Catalog availability does not guarantee image download access.
 - These three providers often index the **same Sentinel-2 acquisition**; they are independent access routes, not independent observations. Compare platform, full timestamp, tile and orbit/product ID; avoid counting duplicates as separate evidence. Sentinel-2 RGB is nominally 10 m/pixel, scene classification 20 m/pixel. Scene cloud percentage can differ greatly from site cloud percentage.
 
-## Additional alternatives (not automatically queried by the bundled script)
+## Additional alternatives (extended mode or targeted fallback only)
 | Source | Use | Access / common limits |
 |---|---|---|
 | [Copernicus Browser](https://browser.dataspace.copernicus.eu/) and Sentinel Hub Process API | Visual browsing or custom processing | Free registration/OAuth, quotas; WebGL/network problems possible |
