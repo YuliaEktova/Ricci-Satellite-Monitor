@@ -1,0 +1,14 @@
+interface:
+  display_name: Ricci Satellite Monitor
+  short_description: Compare recent and six-month-old satellite imagery
+  default_prompt: Use $ricci-satellite-monitor to find and compare recent and six-month-old
+    imagery for my site.
+  icon_small: assets/icon.svg
+  icon_large: assets/icon.svg
+policy:
+  products:
+  - chatgpt
+  - codex
+  - api
+  - atlas
+  allow_implicit_invocation: true
