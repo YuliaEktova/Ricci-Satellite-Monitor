@@ -60,7 +60,7 @@ class Tests(unittest.TestCase):
             return {"id":i,"properties":{"datetime":day+"T08:00:00Z","platform":plat,"sat:relative_orbit":orbit},"assets":{"visual":{"href":i},"scl":{"href":i}}}
         historical=f("2026-06-01","old","sentinel-2a",1)
         recent=f("2026-12-01","new","sentinel-2a",1)
-        b=[1,2,3,4]; mains=[m.metadata("Earth Search",x,b) for x in (historical,recent)]
+        b=[1,2,3,4]; mains=[dict(m.metadata("Earth Search",x,b),cloud_pct=0) for x in (historical,recent)]
         def gather(bounds,start,end,log,collection):
             self.assertEqual(start,end)
             if collection=="landsat-c2-l2": return []
@@ -77,7 +77,7 @@ class Tests(unittest.TestCase):
             out=pathlib.Path(td); errors=[]
             result=m.alternative_images(b,out,mains,set(),[],errors)
             self.assertEqual([x["date"] for x in result],["2026-06-01","2026-12-01"])
-            self.assertTrue(all(x["quality_status"]=="warning" and x["cloud_pct"]==100 for x in result))
+            self.assertTrue(all(x["quality_status"]=="warning" and x["cloud_pct"]==100 and x["alternative_kind"]=="same_source_cloud_variant" for x in result))
             self.assertEqual(len(errors),2)
             self.assertTrue(all(x["provider"]=="Microsoft Planetary Computer" for x in result))
             m.render(out,None,None,dt.date(2026,6,1),alternatives=result)
@@ -113,8 +113,16 @@ class Tests(unittest.TestCase):
             Image.new("RGB",(20,20)).save(dest)
         with tempfile.TemporaryDirectory() as td, patch.object(m,"gather",side_effect=gather),patch.object(m,"crop",side_effect=crop):
             r=m.alternative_images([1,2,3,4],pathlib.Path(td),[main],set(),[],[])
-            self.assertEqual(r[0]["quality_status"],"unknown")
-            self.assertNotIn("cloud_pct",r[0])
+            self.assertEqual(r,[])  # unverified same-source cloud difference is not an alternative
+
+    def test_independent_source_rule(self):
+        main={"platform":"sentinel-2a","provider":"Earth Search","cloud_pct":2}
+        same={"platform":"sentinel-2b","provider":"Microsoft Planetary Computer","cloud_pct":4}
+        self.assertEqual(m.alternative_kind(same,main),"same_source_excluded")
+        same["cloud_pct"]=78
+        self.assertEqual(m.alternative_kind(same,main),"same_source_cloud_variant")
+        independent={"platform":"landsat-8","provider":"Earth Search","qa_cloud_pct":4}
+        self.assertEqual(m.alternative_kind(independent,main),"independent_source")
 
 if __name__=="__main__":
     unittest.main()

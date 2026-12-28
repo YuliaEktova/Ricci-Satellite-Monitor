@@ -251,10 +251,27 @@ def landsat_rgb(provider, feature, bounds, dest):
     if len({c.shape for c in channels})!=1: raise RuntimeError("Landsat band grids differ")
     Image.fromarray(np.stack(channels,axis=-1)).save(dest)
 
+def imagery_origin(record):
+    """Image producer, not a catalog mirror."""
+    if record.get("imagery_origin"): return record["imagery_origin"]
+    name=record.get("platform","").lower()
+    if "sentinel" in name: return "Copernicus/ESA"
+    if "landsat" in name: return "USGS/NASA"
+    if "planet" in name or "skysat" in name: return "Planet"
+    return record.get("provider","unknown")
+
+def alternative_kind(record, main):
+    if not main: return "independent_source"
+    if imagery_origin(record)!=imagery_origin(main): return "independent_source"
+    a,b=record.get("cloud_pct"),main.get("cloud_pct")
+    if a is not None and b is not None and (abs(a-b)>=10 or (a>15)!=(b>15)):
+        return "same_source_cloud_variant"
+    return "same_source_excluded"
+
 def alternative_images(bounds,out,mains,exclusions,catalog_log,attempt_log):
     from PIL import Image
     days=sorted({dt.date.fromisoformat(r["date"]) for r in mains if r})
-    successful=[]; attempted=set()
+    successful=[]; reviewed=[]; attempted=set()
     for day in days:
         candidates=[]
         for collection in ("sentinel-2-l2a","landsat-c2-l2"):
@@ -263,7 +280,7 @@ def alternative_images(bounds,out,mains,exclusions,catalog_log,attempt_log):
         for provider,f in sorted(candidates,key=lambda x:(acquisition(x[1]),preference[x[0]],x[1]["id"])):
             if acquisition(f)!=day or f["id"] in exclusions or (provider,f["id"]) in attempted: continue
             r=metadata(provider,f,bounds)
-            if any(same_acquisition(r,old) for old in [x for x in mains if x]+successful):
+            if any(same_acquisition(r,old) for old in [x for x in mains if x]+reviewed+successful):
                 continue
             attempted.add((provider,f["id"]))
             stem=f"alternative_{len(successful)+1:02d}"
@@ -301,7 +318,21 @@ def alternative_images(bounds,out,mains,exclusions,catalog_log,attempt_log):
                     else:
                         r["quality_status"]="unknown"
                         r["quality_warning"]="SCL недоступен; облачность участка не определена"
+                    day_main=next((x for x in mains if x and x["date"]==str(day)),None)
+                    kind=alternative_kind(r,day_main)
+                    if kind=="same_source_excluded":
+                        r.update(alternative_kind=kind,reason="Same imagery origin; no verified material local cloud difference")
+                        reviewed.append(r); attempt_log.append(r)
+                        continue
                     crop(provider,a["visual"],bounds,path,"PNG")
+                day_main=next((x for x in mains if x and x["date"]==str(day)),None)
+                kind=alternative_kind(r,day_main)
+                if kind=="same_source_excluded":
+                    r.update(alternative_kind=kind,reason="Same imagery origin; no verified material local cloud difference")
+                    reviewed.append(r); attempt_log.append(r)
+                    continue
+                r["alternative_kind"]=kind
+                r["imagery_origin"]=imagery_origin(r)
                 with Image.open(path) as im:
                     im.load(); r["native_pixels"]=list(im.size)
                 r["image"]=path.name; r["display_image"]=stem+".png"
@@ -359,7 +390,7 @@ def render(out, current, historical, target, explicit=False, alternatives=None):
     joined.paste(a,(0,0));joined.paste(b,(size+12,0))
     joined.save(out/"comparison.png")
     for r in alternatives or []:
-        panel(r,"АЛЬТЕРНАТИВНЫЙ СНИМОК",pathlib.Path(r["display_image"]).stem)
+        panel(r,"ВАРИАНТ ОБЛАЧНОСТИ" if r.get("alternative_kind")=="same_source_cloud_variant" else "АЛЬТЕРНАТИВНЫЙ СНИМОК",pathlib.Path(r["display_image"]).stem)
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
@@ -414,22 +445,34 @@ def main():
     dates=sorted({r["date"] for r in (historical,current) if r})
     by_date={}
     for day in dates:
-        count=sum(r["date"]==day for r in alternatives)
+        count=sum(r["date"]==day and r.get("alternative_kind")=="independent_source" for r in alternatives)
+        cloud_variants=sum(r["date"]==day and r.get("alternative_kind")=="same_source_cloud_variant" for r in alternatives)
         catalog_failures=[r for r in report["catalog_attempts"][before_alt:] if r["start"]==day and (r.get("error") or r.get("warning"))]
-        asset_failures=[r for r in alt_log if r["date"]==day]
-        by_date[day]={"count":count,"status":"found" if count else "none_available",
+        asset_failures=[r for r in alt_log if r["date"]==day and r.get("error")]
+        by_date[day]={"count":count,"cloud_variants":cloud_variants,"status":"found" if count else "none_available",
                       "catalog_failures":len(catalog_failures),"asset_failures":len(asset_failures),
-                      "coverage_note":"CDSE search only; commercial/account-only imagery not checked automatically"}
+                      "coverage_note":"See source_audit.json for additional API discovery and required browser checks"}
     render(out,current,historical,target,bool(args.historical),alternatives)
     report.update({"recent":current,"historical":historical,"historical_target":str(target),
                    "historical_reference":"selected recent acquisition" if current and not args.historical else "explicit target" if args.historical else "as-of date (recent missing)",
-                   "alternatives":alternatives,"alternative_errors":alt_log,
+                   "alternatives":[r for r in alternatives if r.get("alternative_kind")=="independent_source"],
+                   "cloud_variants":[r for r in alternatives if r.get("alternative_kind")=="same_source_cloud_variant"],"alternative_errors":[r for r in alt_log if r.get("error")],
+                   "excluded_same_source":[r for r in alt_log if r.get("alternative_kind")=="same_source_excluded"],
                    "alternative_dates":dates,"alternative_by_date":by_date,
                    "main_order":[r["display_image"] for r in (historical,current) if r],
-                   "alternative_status":"found" if alternatives else "none_available",
+                   "alternative_status":"found" if any(r.get("alternative_kind")=="independent_source" for r in alternatives) else "none_available",
                    "native_rgb_resolution_m":10,"display_note":"Enlarged, no added spatial detail"})
     (out/"report.json").write_text(json.dumps(report,ensure_ascii=False,indent=2))
-    print(json.dumps({k:report[k] for k in ("historical","recent","historical_target","alternatives","alternative_status")},ensure_ascii=False))
+    from source_audit import run as run_source_audit, dates_from_report
+    basis=dates_from_report(report)
+    audit_dates=[v["date"] for v in basis.values()]
+    audit=run_source_audit(b,audit_dates,str(args.as_of),report["catalog_attempts"],out/"commercial_previews")
+    audit["date_basis"]=basis
+    (out/"source_audit.json").write_text(json.dumps(audit,ensure_ascii=False,indent=2))
+    report["source_audit"]="source_audit.json"
+    report["source_audit_status"]=audit["status"]
+    (out/"report.json").write_text(json.dumps(report,ensure_ascii=False,indent=2))
+    print(json.dumps({k:report[k] for k in ("historical","recent","historical_target","alternatives","cloud_variants","alternative_status","source_audit_status")},ensure_ascii=False))
     return 0 if current and historical else 2
 
 if __name__=="__main__":
